@@ -1,86 +1,112 @@
+"""
+
+RRAM write endurance, copied from rram/endurance.py when the fefet folder was created
+Not used by FefetPhysics yet; FeFET endurance (interlayer breakdown) replaces it in Phase 3 of the plan
+
+Endurance = failure time / switching time, both Arrhenius expressions evaluated at the pulse's peak Joule temperature
+
+"""
+
 import numpy as np
 import torch
 from typing import Tuple, Dict
 
+
+#==============================
+# Computes the endurance [cycles] of one write pulse from its current, voltage and time steps
 class EnduranceCalculator:
 
-    def __init__(self, switching_barriers):
-        """``switching_barriers``: per material Us [eV] (RRAMPhysics' Eag)."""
-        self.kb = 1.380649e-23        # Boltzmann constant [J/K]
-        self.q = 1.60217663e-19       # Elementary charge [C]
-        self.T0 = 273 + 25            # Ambient temperature [K]
-        self.a0 = 0.25e-9             # Atomic distance [m]
-        self.tox = 5e-9               # Oxide thickness [m]
-        self.f0 = 1e13                # Attempt frequency [Hz]
-        self.Tau_th = 2.3e-10         # Effective thermal time constant [s]
-        self.material_params = {
+    #==============================
+    # switchingBarriers: per material, the switching barrier U_s [eV] (RRAMPhysics' Eag)
+    def __init__(self, switchingBarriers):
+        self.boltzmannConstant = 1.380649e-23       # [J/K]
+        self.elementaryCharge = 1.60217663e-19      # [C]
+        self.ambientTemperature = 273 + 25          # [K]
+        self.atomicDistance = 0.25e-9               # [m]
+        self.oxideThickness = 5e-9                  # [m]
+        self.attemptFrequency = 1e13                # [Hz]
+        self.thermalTimeConstant = 2.3e-10          # effective thermal time constant [s]
+        self.materialParams = {
             'HfO2': {
-                'Us': switching_barriers['HfO2'],
-                'Uf': 1.74,           # Failure barrier > Eag
-                'Cth': 3.1825e-16,    # Effective thermal capacitance [J/K]
+                'switchingBarrier': switchingBarriers['HfO2'],     # U_s [eV]
+                'failureBarrier': 1.74,                            # U_f [eV], larger than Eag
+                'thermalCapacitance': 3.1825e-16,                  # effective thermal capacitance [J/K]
             },
             'Al2O3': {
-                'Us': switching_barriers['Al2O3'],
-                'Uf': 1.35,           # Failure barrier > Eag
-                'Cth': 3.112e-16,
+                'switchingBarrier': switchingBarriers['Al2O3'],
+                'failureBarrier': 1.35,
+                'thermalCapacitance': 3.112e-16,
             },
             'TiO2': {
-                'Us': switching_barriers['TiO2'],
-                'Uf': 1.96,           # Failure barrier > Eag
-                'Cth': 3.3234e-16,
+                'switchingBarrier': switchingBarriers['TiO2'],
+                'failureBarrier': 1.96,
+                'thermalCapacitance': 3.3234e-16,
             }
         }
-        self.current_material = 'HfO2'
-        
-    def calculate_temperature(self, current: torch.Tensor, voltage: torch.Tensor, dt: torch.Tensor) -> float:
-        """Peak Joule-heating temperature of one pulse (implicit Euler, as in rram.va)."""
-        cth = self.material_params[self.current_material]['Cth']
+        self.currentMaterial = 'HfO2'
+
+    #==============================
+    # Returns the peak Joule-heating temperature [K] of one pulse (implicit Euler, as in rram.va)
+    def calculateTemperature(self, current: torch.Tensor, voltage: torch.Tensor, timeSteps: torch.Tensor) -> float:
+        thermalCapacitance = self.materialParams[self.currentMaterial]['thermalCapacitance']
         power = (voltage * current).abs().detach().cpu().double().numpy()
-        temperature = peak = self.T0
-        for dt_i, power_i in zip(dt.detach().cpu().double().numpy(), power):
-            temperature = (temperature + dt_i * (power_i / cth + self.T0 / self.Tau_th)) / (1 + dt_i / self.Tau_th)
-            peak = max(peak, temperature)
-        return float(peak)
+        temperature = peakTemperature = self.ambientTemperature
+        for timeStep, powerAtStep in zip(timeSteps.detach().cpu().double().numpy(), power):
+            heating = powerAtStep / thermalCapacitance + self.ambientTemperature / self.thermalTimeConstant
+            temperature = (temperature + timeStep * heating) / (1 + timeStep / self.thermalTimeConstant)
+            peakTemperature = max(peakTemperature, temperature)
+        return float(peakTemperature)
 
-    def calculate_run_time(self, voltage: float, temperature: float) -> float:
-        Us_joules = self.material_params[self.current_material]['Us'] * self.q
-        
-        return (2 * self.tox) / (self.f0 * self.a0) * \
-            np.exp(Us_joules / (self.kb * temperature)) * \
-            np.exp(-self.q * abs(voltage) * self.a0 / (2 * self.kb * temperature * self.tox))
+    #==============================
+    # Returns the time [s] for a barrier of barrierEv [eV] to be crossed at this voltage and temperature (Arrhenius)
+    def barrierCrossingTime(self, barrierEv: float, voltage: float, temperature: float) -> float:
+        barrierJoules = barrierEv * self.elementaryCharge
+        thermalEnergy = self.boltzmannConstant * temperature
+        fieldLowering = self.elementaryCharge * abs(voltage) * self.atomicDistance / (2 * self.oxideThickness)
+        return ((2 * self.oxideThickness) / (self.attemptFrequency * self.atomicDistance)
+                * np.exp(barrierJoules / thermalEnergy) * np.exp(-fieldLowering / thermalEnergy))
 
-    def calculate_failure_time(self, voltage: float, temperature: float) -> float:
-        Uf_joules = self.material_params[self.current_material]['Uf'] * self.q
-        
-        return (2 * self.tox) / (self.f0 * self.a0) * \
-            np.exp(Uf_joules / (self.kb * temperature)) * \
-            np.exp(-self.q * abs(voltage) * self.a0 / (2 * self.kb * temperature * self.tox))
+    #==============================
+    # Returns the switching time [s]: crossing time of the switching barrier U_s
+    def calculateRunTime(self, voltage: float, temperature: float) -> float:
+        switchingBarrier = self.materialParams[self.currentMaterial]['switchingBarrier']
+        return self.barrierCrossingTime(switchingBarrier, voltage, temperature)
 
-    def calculate_endurance(self, current: torch.Tensor, voltage: torch.Tensor, dt: torch.Tensor,
-                          material: str = 'HfO2') -> Tuple[float, Dict]:
-        """Endurance of one operation from its current, voltage and time-step sequences in physical units."""
-        self.update_material(material)
-        
-        temperature = self.calculate_temperature(current, voltage, dt)
-        mean_current, mean_voltage = current.mean().item(), voltage.mean().item()
-        ts = self.calculate_run_time(mean_voltage, temperature)
-        tf = self.calculate_failure_time(mean_voltage, temperature)
-        endurance = tf / ts
+    #==============================
+    # Returns the failure time [s]: crossing time of the failure barrier U_f
+    def calculateFailureTime(self, voltage: float, temperature: float) -> float:
+        failureBarrier = self.materialParams[self.currentMaterial]['failureBarrier']
+        return self.barrierCrossingTime(failureBarrier, voltage, temperature)
+
+    #==============================
+    # Returns tuple of (endurance, metrics) for one pulse
+    # endurance is failure time / switching time [cycles]; metrics is a dict of the intermediate values
+    def calculateEndurance(self, current: torch.Tensor, voltage: torch.Tensor, timeSteps: torch.Tensor,
+                           material: str = 'HfO2') -> Tuple[float, Dict]:
+        self.updateMaterial(material)
+
+        temperature = self.calculateTemperature(current, voltage, timeSteps)
+        meanCurrent, meanVoltage = current.mean().item(), voltage.mean().item()
+        runTime = self.calculateRunTime(meanVoltage, temperature)
+        failureTime = self.calculateFailureTime(meanVoltage, temperature)
+        endurance = failureTime / runTime
 
         metrics = {
             'temperature': temperature,
-            'run_time': ts,
-            'failure_time': tf,
+            'run_time': runTime,
+            'failure_time': failureTime,
             'endurance_cycles': endurance,
-            'current': mean_current,
-            'voltage': mean_voltage,
-            'run_energy': abs(mean_current * mean_voltage * ts),
-            'failure_energy': abs(mean_current * mean_voltage * tf)
+            'current': meanCurrent,
+            'voltage': meanVoltage,
+            'run_energy': abs(meanCurrent * meanVoltage * runTime),
+            'failure_energy': abs(meanCurrent * meanVoltage * failureTime)
         }
 
         return endurance, metrics
 
-    def update_material(self, material: str):
-        if material not in self.material_params:
+    #==============================
+    # Selects the material whose parameters the other methods use
+    def updateMaterial(self, material: str):
+        if material not in self.materialParams:
             raise ValueError(f"Unknown material: {material}")
-        self.current_material = material
+        self.currentMaterial = material
