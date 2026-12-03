@@ -2,9 +2,7 @@ import numpy as np
 import torch
 from typing import Tuple, Dict
 
-
 class EnduranceCalculator:
-    """RRAM write endurance: failure time over switching time at the pulse's peak temperature."""
 
     def __init__(self, switching_barriers):
         """``switching_barriers``: per material Us [eV] (RRAMPhysics' Eag)."""
